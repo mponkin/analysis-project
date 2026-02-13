@@ -26,18 +26,19 @@ where
 /// `consider creating a new trait with all of these as supertraits and using that trait here instead`
 pub trait MyReader: std::io::Read + std::fmt::Debug + 'static {}
 impl<T: std::io::Read + std::fmt::Debug + 'static> MyReader for T {}
+
 // подсказка: вместо trait-объекта можно дженерик
 /// Итератор, на выходе которого - строки распарсенной структуры данных
 #[derive(Debug)]
-struct LogIterator {
+struct LogIterator<T: MyReader> {
     lines: std::iter::Filter<
-        std::io::Lines<std::io::BufReader<RefMutWrapper<'static, Box<dyn MyReader>>>>,
+        std::io::Lines<std::io::BufReader<RefMutWrapper<'static, T>>>,
         fn(&Result<String, std::io::Error>) -> bool,
     >,
-    reader_rc: std::rc::Rc<std::cell::RefCell<Box<dyn MyReader>>>,
+    reader_rc: std::rc::Rc<std::cell::RefCell<T>>,
 }
-impl LogIterator {
-    fn new(r: std::rc::Rc<std::cell::RefCell<Box<dyn MyReader>>>) -> Self {
+impl<T: MyReader> LogIterator<T> {
+    fn new(r: std::rc::Rc<std::cell::RefCell<T>>) -> Self {
         use std::io::BufRead;
         // подсказка: unsafe избыточен, да и весь rc - тоже
         // примечание автора прототипа:
@@ -62,7 +63,7 @@ impl LogIterator {
         }
     }
 }
-impl Iterator for LogIterator {
+impl<T: MyReader> Iterator for LogIterator<T> {
     type Item = parse::LogLine;
     fn next(&mut self) -> Option<Self::Item> {
         let line = self.lines.next()?.ok()?;
@@ -73,8 +74,8 @@ impl Iterator for LogIterator {
 
 // подсказка: RefCell вообще не нужен
 /// Принимает поток байт, отдаёт отфильтрованные и распарсенные логи
-pub fn read_log(
-    input: std::rc::Rc<std::cell::RefCell<Box<dyn MyReader>>>,
+pub fn read_log<T: MyReader>(
+    input: std::rc::Rc<std::cell::RefCell<T>>,
     mode: u8,
     request_ids: Vec<u32>,
 ) -> Vec<LogLine> {
@@ -200,11 +201,11 @@ App::Journal BuyAsset UserBacket{"user_id":"Alice","backet":Backet{"asset_id":"m
 
     #[test]
     fn test_all() {
-        let refcell1: std::rc::Rc<std::cell::RefCell<Box<dyn MyReader>>> =
-            std::rc::Rc::new(std::cell::RefCell::new(Box::new(SOURCE1.as_bytes())));
+        let refcell1: std::rc::Rc<std::cell::RefCell<&[u8]>> =
+            std::rc::Rc::new(std::cell::RefCell::new(SOURCE1.as_bytes()));
         assert_eq!(read_log(refcell1.clone(), READ_MODE_ALL, vec![]).len(), 1);
-        let refcell: std::rc::Rc<std::cell::RefCell<Box<dyn MyReader>>> =
-            std::rc::Rc::new(std::cell::RefCell::new(Box::new(SOURCE.as_bytes())));
+        let refcell: std::rc::Rc<std::cell::RefCell<&[u8]>> =
+            std::rc::Rc::new(std::cell::RefCell::new(SOURCE.as_bytes()));
         let all_parsed = read_log(refcell.clone(), READ_MODE_ALL, vec![]);
         println!("all parsed:");
         all_parsed

@@ -14,6 +14,8 @@
 //  -- по ошибкам
 //  -- по изменению счёта (купить/продать)
 
+use std::fs::File;
+
 // Модель данных:
 // - Пользователь (userid, имя)
 // - Вещи
@@ -63,9 +65,9 @@ fn main() {
         filename,
         std::env::current_dir().unwrap().to_string_lossy()
     );
-    let file: std::rc::Rc<std::cell::RefCell<Box<dyn analysis::MyReader>>> = std::rc::Rc::new(
-        std::cell::RefCell::new(Box::new(std::fs::File::open(filename).unwrap())),
-    );
+    let file: std::rc::Rc<std::cell::RefCell<File>> = std::rc::Rc::new(std::cell::RefCell::new(
+        std::fs::File::open(filename).unwrap(),
+    ));
 
     let logs = analysis::read_log(file.clone(), analysis::READ_MODE_ALL, vec![]);
     println!("got logs:");
