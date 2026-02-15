@@ -1,10 +1,12 @@
-// TODO optionally add proper error?
+#![allow(clippy::type_complexity)]
+
+use std::num::ParseIntError;
 
 /// Трейт, чтобы **реализовывать** и **требовать** метод 'распарсь и покажи,
 /// что распарсить осталось'
 pub trait Parser {
     type Dest;
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()>;
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError>;
 }
 /// Вспомогательный трейт, чтобы писать собственный десериализатор
 /// (по решаемой задаче - отдалённый аналог `serde::Deserialize`)
@@ -13,8 +15,46 @@ pub trait Parsable: Sized {
     fn parser() -> Self::Parser;
 }
 
+/// Ошибки парсинга
+#[derive(Debug, PartialEq)]
+pub enum ParseError {
+    /// Ошибка парсинга инта
+    ParseIntError(ParseIntError),
+    /// Невозможно разделить строку по индексу
+    UnableToSplitString,
+    /// Найден символ не входящий в 16-ричное число
+    NonHexCharacterFound,
+    /// Получено значение 0, ожидалось ненулевое
+    NonZeroExpected,
+    /// Не найден префикс строки
+    PrefixNotFound,
+    /// Открытые кавычки или скобки не закрыты
+    ClosingSymbolNotFound,
+    /// Пустая строка
+    EmptyString,
+    /// Найдены экранированные кавычки, там где их быть не должно
+    UnexpectedEscapedChar,
+}
+
+impl From<ParseIntError> for ParseError {
+    fn from(value: ParseIntError) -> Self {
+        Self::ParseIntError(value)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct NonEmptyString(String);
+
+impl NonEmptyString {
+    pub fn new(s: String) -> Option<Self> {
+        if s.is_empty() { None } else { Some(Self(s)) }
+    }
+}
+
 pub mod stdp {
     use std::num::{NonZeroI32, NonZeroU32};
+
+    use crate::parse::ParseError;
 
     // parsers for std types
     use super::Parser;
@@ -24,7 +64,7 @@ pub mod stdp {
     pub struct U32;
     impl Parser for U32 {
         type Dest = u32;
-        fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+        fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
             let (remaining, is_hex) = input
                 .strip_prefix("0x")
                 .map_or((input, false), |remaining| (remaining, true));
@@ -36,14 +76,13 @@ pub mod stdp {
                     _ => Some(idx),
                 })
                 .unwrap_or(remaining.len());
-            let value = u32::from_str_radix(&remaining[..end_idx], if is_hex { 16 } else { 10 })
-                .map_err(|_| ())?;
+            let value = u32::from_str_radix(&remaining[..end_idx], if is_hex { 16 } else { 10 })?;
 
-            if let Some(value) = NonZeroU32::new(value) {
-                Ok((&remaining[end_idx..], value.get()))
-            } else {
-                Err(()) // в наших логах нет нулей, ноль в операции - фикция
-            }
+            let value = NonZeroU32::new(value)
+                .ok_or(ParseError::NonZeroExpected)?
+                .get();
+
+            Ok((&remaining[end_idx..], value))
         }
     }
 
@@ -52,19 +91,19 @@ pub mod stdp {
     pub struct I32;
     impl Parser for I32 {
         type Dest = i32;
-        fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+        fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
             let end_idx = input
                 .char_indices()
                 .skip(1)
                 .find_map(|(idx, c)| (!c.is_ascii_digit()).then_some(idx))
                 .unwrap_or(input.len());
-            let value = input[..end_idx].parse().map_err(|_| ())?;
+            let value = input[..end_idx].parse()?;
 
-            if let Some(value) = NonZeroI32::new(value) {
-                Ok((&input[end_idx..], value.get()))
-            } else {
-                Err(()) // в наших логах нет нулей, ноль в операции - фикция
-            }
+            let value = NonZeroI32::new(value)
+                .ok_or(ParseError::NonZeroExpected)?
+                .get();
+
+            Ok((&input[end_idx..], value))
         }
     }
     /// Шестнадцатеричные байты (пригодится при парсинге блобов)
@@ -72,12 +111,14 @@ pub mod stdp {
     pub struct Byte;
     impl Parser for Byte {
         type Dest = u8;
-        fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
-            let (to_parse, remaining) = input.split_at_checked(2).ok_or(())?;
+        fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
+            let (to_parse, remaining) = input
+                .split_at_checked(2)
+                .ok_or(ParseError::UnableToSplitString)?;
             if !to_parse.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Err(());
+                return Err(ParseError::NonHexCharacterFound);
             }
-            let value = u8::from_str_radix(to_parse, 16).map_err(|_| ())?;
+            let value = u8::from_str_radix(to_parse, 16)?;
             Ok((remaining, value))
         }
     }
@@ -86,24 +127,22 @@ pub mod stdp {
 /// Обернуть строку в кавычки, экранировав кавычки, которые в строке уже есть
 fn quote(input: &str) -> String {
     let mut result = String::from("\"");
-    result.extend(
-        input
-            .chars()
-            .map(|c| match c {
-                '\\' | '"' => ['\\', c].into_iter().take(2),
-                _ => [c, ' '].into_iter().take(1),
-            })
-            .flatten(),
-    );
+    result.extend(input.chars().flat_map(|c| match c {
+        '\\' | '"' => ['\\', c].into_iter().take(2),
+        _ => [c, ' '].into_iter().take(1),
+    }));
     result.push('"');
     result
 }
 /// Распарсить строку, которую ранее [обернули в кавычки](quote)
 // `"abc\"def\\ghi"nice` -> (`abcd"def\ghi`, `nice`)
-fn do_unquote<'a>(input: &'a str) -> Result<(&'a str, String), ()> {
+fn do_unquote(input: &str) -> Result<(&str, String), ParseError> {
     let mut result = String::new();
     let mut escaped_now = false;
-    let mut chars = input.strip_prefix("\"").ok_or(())?.chars();
+    let mut chars = input
+        .strip_prefix("\"")
+        .ok_or(ParseError::PrefixNotFound)?
+        .chars();
     while let Some(c) = chars.next() {
         match (c, escaped_now) {
             ('"' | '\\', true) => {
@@ -118,27 +157,28 @@ fn do_unquote<'a>(input: &'a str) -> Result<(&'a str, String), ()> {
             }
         }
     }
-    Err(()) // строка кончилась, не закрыв кавычку
+    Err(ParseError::ClosingSymbolNotFound) // строка кончилась, не закрыв кавычку
 }
 /// Распарсить строку, обёрную в кавычки
 /// (сокращённая версия [do_unquote], в которой вложенные кавычки не предусмотрены)
-fn do_unquote_non_escaped<'a>(input: &'a str) -> Result<(&'a str, String), ()> {
-    let input = input.strip_prefix("\"").ok_or(())?;
-    let quote_byteidx = input.find('"').ok_or(())?;
-    if 0 == quote_byteidx || Some("\\") == input.get(quote_byteidx - 1..quote_byteidx) {
-        return Err(());
+fn do_unquote_non_escaped(input: &str) -> Result<(&str, NonEmptyString), ParseError> {
+    let input = input.strip_prefix("\"").ok_or(ParseError::PrefixNotFound)?;
+    let quote_byteidx = input.find('"').ok_or(ParseError::ClosingSymbolNotFound)?;
+    if quote_byteidx > 0 && Some("\\") == input.get(quote_byteidx - 1..quote_byteidx) {
+        return Err(ParseError::UnexpectedEscapedChar);
     }
-    Ok((
-        &input[1 + quote_byteidx..],
-        input[..quote_byteidx].to_string(),
-    ))
+
+    let result =
+        NonEmptyString::new(input[..quote_byteidx].to_string()).ok_or(ParseError::EmptyString)?;
+
+    Ok((&input[1 + quote_byteidx..], result))
 }
 /// Парсер кавычек
 #[derive(Debug, Clone)]
 pub struct Unquote;
 impl Parser for Unquote {
     type Dest = String;
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         do_unquote(input)
     }
 }
@@ -151,7 +191,7 @@ fn unquote() -> Unquote {
 pub struct AsIs;
 impl Parser for AsIs {
     type Dest = String;
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         Ok((&input[input.len()..], input.into()))
     }
 }
@@ -163,23 +203,29 @@ pub struct Tag {
 }
 impl Parser for Tag {
     type Dest = ();
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
-        Ok((input.strip_prefix(self.tag).ok_or(())?, ()))
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
+        Ok((
+            input
+                .strip_prefix(self.tag)
+                .ok_or(ParseError::PrefixNotFound)?,
+            (),
+        ))
     }
 }
 /// Конструктор [Tag]
 fn tag(tag: &'static str) -> Tag {
     Tag { tag }
 }
+
 /// Парсер [тэга](Tag), обёрнутого в кавычки
 #[derive(Debug, Clone)]
 pub struct QuotedTag(Tag);
 impl Parser for QuotedTag {
     type Dest = ();
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         let (remaining, candidate) = do_unquote_non_escaped(input)?;
-        if !self.0.parse(&candidate)?.0.is_empty() {
-            return Err(());
+        if !self.0.parse(&candidate.0)?.0.is_empty() {
+            return Err(ParseError::PrefixNotFound);
         }
         Ok((remaining, ()))
     }
@@ -195,7 +241,7 @@ pub struct StripWhitespace<T> {
 }
 impl<T: Parser> Parser for StripWhitespace<T> {
     type Dest = T::Dest;
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         self.parser
             .parse(input.trim_start())
             .map(|(remaining, parsed)| (remaining.trim_start(), parsed))
@@ -225,7 +271,7 @@ where
     Suffix: Parser,
 {
     type Dest = T::Dest;
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         let (remaining, _) = self.prefix_to_ignore.parse(input)?;
         let (remaining, result) = self.dest_parser.parse(remaining)?;
         self.suffix_to_ignore
@@ -259,7 +305,7 @@ pub struct Map<T, M> {
 }
 impl<T: Parser, Dest: Sized, M: Fn(T::Dest) -> Dest> Parser for Map<T, M> {
     type Dest = Dest;
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         self.parser
             .parse(input)
             .map(|(remaining, pre_result)| (remaining, (self.map)(pre_result)))
@@ -282,7 +328,7 @@ where
     T: Parser,
 {
     type Dest = T::Dest;
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         let (remaining, _) = self.prefix_to_ignore.parse(input)?;
         self.dest_parser.parse(remaining)
     }
@@ -310,7 +356,7 @@ where
     A1: Parser,
 {
     type Dest = (A0::Dest, A1::Dest);
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         let (remaining, a0) = self.parser.0.parse(input)?;
         self.parser
             .1
@@ -330,7 +376,7 @@ where
     A2: Parser,
 {
     type Dest = (A0::Dest, A1::Dest, A2::Dest);
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         let (remaining, a0) = self.parser.0.parse(input)?;
         let (remaining, a1) = self.parser.1.parse(remaining)?;
         self.parser
@@ -354,7 +400,7 @@ where
     A3: Parser,
 {
     type Dest = (A0::Dest, A1::Dest, A2::Dest, A3::Dest);
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         let (remaining, a0) = self.parser.0.parse(input)?;
         let (remaining, a1) = self.parser.1.parse(remaining)?;
         let (remaining, a2) = self.parser.2.parse(remaining)?;
@@ -392,7 +438,7 @@ where
     T: Parser,
 {
     type Dest = T::Dest;
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         self.parser.parse(input)
     }
 }
@@ -423,14 +469,14 @@ where
     A1: Parser,
 {
     type Dest = (A0::Dest, A1::Dest);
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         match self.parsers.0.parse(input) {
             Ok((remaining, a0)) => self
                 .parsers
                 .1
                 .parse(remaining)
                 .map(|(remaining, a1)| (remaining, (a0, a1))),
-            Err(()) => self.parsers.1.parse(input).and_then(|(remaining, a1)| {
+            Err(_) => self.parsers.1.parse(input).and_then(|(remaining, a1)| {
                 self.parsers
                     .0
                     .parse(remaining)
@@ -451,7 +497,7 @@ where
     A2: Parser,
 {
     type Dest = (A0::Dest, A1::Dest, A2::Dest);
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         match self.parsers.0.parse(input) {
             Ok((remaining, a0)) => match self.parsers.1.parse(remaining) {
                 Ok((remaining, a1)) => self
@@ -459,35 +505,35 @@ where
                     .2
                     .parse(remaining)
                     .map(|(remaining, a2)| (remaining, (a0, a1, a2))),
-                Err(()) => self.parsers.2.parse(remaining).and_then(|(remaining, a2)| {
+                Err(_) => self.parsers.2.parse(remaining).and_then(|(remaining, a2)| {
                     self.parsers
                         .1
                         .parse(remaining)
                         .map(|(remaining, a1)| (remaining, (a0, a1, a2)))
                 }),
             },
-            Err(()) => match self.parsers.1.parse(input) {
+            Err(_) => match self.parsers.1.parse(input) {
                 Ok((remaining, a1)) => match self.parsers.0.parse(remaining) {
                     Ok((remaining, a0)) => self
                         .parsers
                         .2
                         .parse(remaining)
                         .map(|(remaining, a2)| (remaining, (a0, a1, a2))),
-                    Err(()) => self.parsers.2.parse(remaining).and_then(|(remaining, a2)| {
+                    Err(_) => self.parsers.2.parse(remaining).and_then(|(remaining, a2)| {
                         self.parsers
                             .0
                             .parse(remaining)
                             .map(|(remaining, a0)| (remaining, (a0, a1, a2)))
                     }),
                 },
-                Err(()) => self.parsers.2.parse(input).and_then(|(remaining, a2)| {
+                Err(_) => self.parsers.2.parse(input).and_then(|(remaining, a2)| {
                     match self.parsers.0.parse(remaining) {
                         Ok((remaining, a0)) => self
                             .parsers
                             .1
                             .parse(remaining)
                             .map(|(remaining, a1)| (remaining, (a0, a1, a2))),
-                        Err(()) => self.parsers.1.parse(remaining).and_then(|(remaining, a1)| {
+                        Err(_) => self.parsers.1.parse(remaining).and_then(|(remaining, a1)| {
                             self.parsers
                                 .0
                                 .parse(remaining)
@@ -520,8 +566,12 @@ pub struct List<T> {
 }
 impl<T: Parser> Parser for List<T> {
     type Dest = Vec<T::Dest>;
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
-        let mut remaining = input.trim_start().strip_prefix('[').ok_or(())?.trim_start();
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
+        let mut remaining = input
+            .trim_start()
+            .strip_prefix('[')
+            .ok_or(ParseError::PrefixNotFound)?
+            .trim_start();
         let mut result = Vec::new();
         while !remaining.is_empty() {
             match remaining.strip_prefix(']') {
@@ -531,14 +581,14 @@ impl<T: Parser> Parser for List<T> {
                     let new_remaining = new_remaining
                         .trim_start()
                         .strip_prefix(',')
-                        .ok_or(())?
+                        .ok_or(ParseError::PrefixNotFound)?
                         .trim_start();
                     result.push(item);
                     remaining = new_remaining;
                 }
             }
         }
-        Err(()) // строка кончилась, не закрыв скобку
+        Err(ParseError::ClosingSymbolNotFound) // строка кончилась, не закрыв скобку
     }
 }
 /// Конструктор для [List]
@@ -558,7 +608,7 @@ where
     A1: Parser<Dest = Dest>,
 {
     type Dest = Dest;
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         if let Ok(ok) = self.parser.0.parse(input) {
             return Ok(ok);
         }
@@ -577,7 +627,7 @@ where
     A2: Parser<Dest = Dest>,
 {
     type Dest = Dest;
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         // match вместо тут не подойдёт - нужно лениво
         if let Ok(ok) = self.parser.0.parse(input) {
             return Ok(ok);
@@ -607,7 +657,7 @@ where
     A3: Parser<Dest = Dest>,
 {
     type Dest = Dest;
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         if let Ok(ok) = self.parser.0.parse(input) {
             return Ok(ok);
         }
@@ -650,7 +700,7 @@ where
     A7: Parser<Dest = Dest>,
 {
     type Dest = Dest;
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         if let Ok(ok) = self.parser.0.parse(input) {
             return Ok(ok);
         }
@@ -710,7 +760,7 @@ pub struct Take<T> {
 }
 impl<T: Parser> Parser for Take<T> {
     type Dest = Vec<T::Dest>;
-    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ()> {
+    fn parse<'a>(&self, input: &'a str) -> Result<(&'a str, Self::Dest), ParseError> {
         let mut remaining = input;
         let mut result = Vec::new();
         for _ in 0..self.count {
@@ -949,7 +999,7 @@ impl Parsable for Announcements {
     }
 }
 
-pub fn just_parse<T: Parsable>(input: &str) -> Result<(&str, T), ()> {
+pub fn just_parse<T: Parsable>(input: &str) -> Result<(&str, T), ParseError> {
     T::parser().parse(input)
 }
 
@@ -1049,14 +1099,14 @@ impl Parsable for SystemLogErrorKind {
                         strip_whitespace(tag("NetworkError")),
                         strip_whitespace(unquote()),
                     ),
-                    |error| SystemLogErrorKind::NetworkError(error),
+                    SystemLogErrorKind::NetworkError,
                 ),
                 map(
                     preceded(
                         strip_whitespace(tag("AccessDenied")),
                         strip_whitespace(unquote()),
                     ),
-                    |error| SystemLogErrorKind::AccessDenied(error),
+                    SystemLogErrorKind::AccessDenied,
                 ),
             ),
         )
@@ -1085,14 +1135,14 @@ impl Parsable for SystemLogTraceKind {
                         strip_whitespace(tag("SendRequest")),
                         strip_whitespace(unquote()),
                     ),
-                    |request| SystemLogTraceKind::SendRequest(request),
+                    SystemLogTraceKind::SendRequest,
                 ),
                 map(
                     preceded(
                         strip_whitespace(tag("GetResponse")),
                         strip_whitespace(unquote()),
                     ),
-                    |response| SystemLogTraceKind::GetResponse(response),
+                    SystemLogTraceKind::GetResponse,
                 ),
             ),
         )
@@ -1148,14 +1198,14 @@ impl Parsable for AppLogErrorKind {
             alt2(
                 map(
                     preceded(strip_whitespace(tag("LackOf")), strip_whitespace(unquote())),
-                    |error| AppLogErrorKind::LackOf(error),
+                    AppLogErrorKind::LackOf,
                 ),
                 map(
                     preceded(
                         strip_whitespace(tag("SystemError")),
                         strip_whitespace(unquote()),
                     ),
-                    |error| AppLogErrorKind::SystemError(error),
+                    AppLogErrorKind::SystemError,
                 ),
             ),
         )
@@ -1195,28 +1245,28 @@ impl Parsable for AppLogTraceKind {
                         strip_whitespace(tag("Connect")),
                         strip_whitespace(AuthData::parser()),
                     ),
-                    |authdata| AppLogTraceKind::Connect(authdata),
+                    AppLogTraceKind::Connect,
                 ),
                 map(
                     preceded(
                         strip_whitespace(tag("SendRequest")),
                         strip_whitespace(unquote()),
                     ),
-                    |trace| AppLogTraceKind::SendRequest(trace),
+                    AppLogTraceKind::SendRequest,
                 ),
                 map(
                     preceded(
                         strip_whitespace(tag("Check")),
                         strip_whitespace(Announcements::parser()),
                     ),
-                    |announcements| AppLogTraceKind::Check(announcements),
+                    AppLogTraceKind::Check,
                 ),
                 map(
                     preceded(
                         strip_whitespace(tag("GetResponse")),
                         strip_whitespace(unquote()),
                     ),
-                    |trace| AppLogTraceKind::GetResponse(trace),
+                    AppLogTraceKind::GetResponse,
                 ),
             ),
         )
@@ -1338,11 +1388,11 @@ impl Parsable for AppLogJournalKind {
                 ),
                 map(
                     preceded(strip_whitespace(tag("DepositCash")), UserCash::parser()),
-                    |user_cash| AppLogJournalKind::DepositCash(user_cash),
+                    AppLogJournalKind::DepositCash,
                 ),
                 map(
                     preceded(strip_whitespace(tag("WithdrawCash")), UserCash::parser()),
-                    |user_cash| AppLogJournalKind::DepositCash(user_cash),
+                    AppLogJournalKind::DepositCash,
                 ),
                 map(
                     preceded(strip_whitespace(tag("BuyAsset")), UserBacket::parser()),
@@ -1371,11 +1421,9 @@ impl Parsable for AppLogKind {
         strip_whitespace(preceded(
             tag("App::"),
             alt3(
-                map(AppLogErrorKind::parser(), |error| AppLogKind::Error(error)),
-                map(AppLogTraceKind::parser(), |trace| AppLogKind::Trace(trace)),
-                map(AppLogJournalKind::parser(), |journal| {
-                    AppLogKind::Journal(journal)
-                }),
+                map(AppLogErrorKind::parser(), AppLogKind::Error),
+                map(AppLogTraceKind::parser(), AppLogKind::Trace),
+                map(AppLogJournalKind::parser(), AppLogKind::Journal),
             ),
         ))
     }
@@ -1389,8 +1437,8 @@ impl Parsable for LogKind {
     >;
     fn parser() -> Self::Parser {
         strip_whitespace(alt2(
-            map(SystemLogKind::parser(), |system| LogKind::System(system)),
-            map(AppLogKind::parser(), |app| LogKind::App(app)),
+            map(SystemLogKind::parser(), LogKind::System),
+            map(AppLogKind::parser(), LogKind::App),
         ))
     }
 }
@@ -1427,21 +1475,36 @@ mod test {
     fn test_u32() {
         assert_eq!(stdp::U32.parse("411"), Ok(("", 411)));
         assert_eq!(stdp::U32.parse("411ab"), Ok(("ab", 411)));
-        assert_eq!(stdp::U32.parse(""), Err(()));
-        assert_eq!(stdp::U32.parse("-3"), Err(()));
+        assert!(matches!(
+            stdp::U32.parse(""),
+            Err(ParseError::ParseIntError(_))
+        ));
+        assert!(matches!(
+            stdp::U32.parse("-3"),
+            Err(ParseError::ParseIntError(_))
+        ));
         assert_eq!(stdp::U32.parse("0x03"), Ok(("", 0x3)));
         assert_eq!(stdp::U32.parse("0x03abg"), Ok(("g", 0x3ab)));
-        assert_eq!(stdp::U32.parse("0x"), Err(()));
+        assert!(matches!(
+            stdp::U32.parse("0x"),
+            Err(ParseError::ParseIntError(_))
+        ));
     }
 
     #[test]
     fn test_i32() {
         assert_eq!(stdp::I32.parse("411"), Ok(("", 411)));
         assert_eq!(stdp::I32.parse("411ab"), Ok(("ab", 411)));
-        assert_eq!(stdp::I32.parse(""), Err(()));
+        assert!(matches!(
+            stdp::I32.parse(""),
+            Err(ParseError::ParseIntError(_))
+        ));
         assert_eq!(stdp::I32.parse("-3"), Ok(("", -3)));
-        assert_eq!(stdp::I32.parse("0x03"), Err(()));
-        assert_eq!(stdp::I32.parse("-"), Err(()));
+        assert_eq!(stdp::I32.parse("0x03"), Err(ParseError::NonZeroExpected));
+        assert!(matches!(
+            stdp::I32.parse("-"),
+            Err(ParseError::ParseIntError(_))
+        ));
     }
 
     #[test]
@@ -1452,24 +1515,36 @@ mod test {
 
     #[test]
     fn test_do_unquote_non_escaped() {
-        assert_eq!(do_unquote_non_escaped(r#""411""#), Ok(("", "411".into())));
-        assert_eq!(do_unquote_non_escaped(r#" "411""#), Err(()));
-        assert_eq!(do_unquote_non_escaped(r#"411"#), Err(()));
+        assert_eq!(
+            do_unquote_non_escaped(r#""411""#),
+            Ok(("", NonEmptyString::new("411".into()).unwrap()))
+        );
+        assert_eq!(
+            do_unquote_non_escaped(r#" "411""#),
+            Err(ParseError::PrefixNotFound)
+        );
+        assert_eq!(
+            do_unquote_non_escaped(r#"411"#),
+            Err(ParseError::PrefixNotFound)
+        );
     }
 
     #[test]
     fn test_unquote() {
         assert_eq!(Unquote.parse(r#""411""#), Ok(("", "411".into())));
-        assert_eq!(Unquote.parse(r#" "411""#), Err(()));
-        assert_eq!(Unquote.parse(r#"411"#), Err(()));
-
+        assert_eq!(Unquote.parse(r#" "411""#), Err(ParseError::PrefixNotFound));
+        assert_eq!(Unquote.parse(r#"411"#), Err(ParseError::PrefixNotFound));
         assert_eq!(Unquote.parse(r#""ni\\c\"e""#), Ok(("", r#"ni\c"e"#.into())));
     }
 
     #[test]
     fn test_tag() {
         assert_eq!(tag("key=").parse("key=value"), Ok(("value", ())));
-        assert_eq!(tag("key=").parse("key:value"), Err(()));
+        assert_eq!(
+            tag("key=").parse("key:value"),
+            Err(ParseError::PrefixNotFound)
+        );
+        assert_eq!(tag("key=").parse("key="), Ok(("", ())));
     }
 
     #[test]
@@ -1478,8 +1553,14 @@ mod test {
             quoted_tag("key").parse(r#""key"=value"#),
             Ok(("=value", ()))
         );
-        assert_eq!(quoted_tag("key").parse(r#""key:"value"#), Err(()));
-        assert_eq!(quoted_tag("key").parse(r#"key=value"#), Err(()));
+        assert_eq!(
+            quoted_tag("key").parse(r#""key:"value"#),
+            Err(ParseError::PrefixNotFound)
+        );
+        assert_eq!(
+            quoted_tag("key").parse(r#"key=value"#),
+            Err(ParseError::PrefixNotFound)
+        );
     }
 
     #[test]
@@ -1507,11 +1588,11 @@ mod test {
         );
         assert_eq!(
             delimited(tag("["), stdp::U32, tag("]")).parse("0x32]"),
-            Err(())
+            Err(ParseError::PrefixNotFound)
         );
         assert_eq!(
             delimited(tag("["), stdp::U32, tag("]")).parse("[0x32"),
-            Err(())
+            Err(ParseError::PrefixNotFound)
         );
     }
 
@@ -1521,8 +1602,14 @@ mod test {
             key_value("key", stdp::U32).parse(r#""key":32,"#),
             Ok(("", 32))
         );
-        assert_eq!(key_value("key", stdp::U32).parse(r#"key:32,"#), Err(()));
-        assert_eq!(key_value("key", stdp::U32).parse(r#""key":32"#), Err(()));
+        assert_eq!(
+            key_value("key", stdp::U32).parse(r#"key:32,"#),
+            Err(ParseError::PrefixNotFound)
+        );
+        assert_eq!(
+            key_value("key", stdp::U32).parse(r#""key":32"#),
+            Err(ParseError::PrefixNotFound)
+        );
         assert_eq!(
             key_value("key", stdp::U32).parse(r#" "key" : 32 , nice"#),
             Ok(("nice", 32))
@@ -1539,7 +1626,10 @@ mod test {
             list(stdp::U32).parse(" [ 1 , 2 , 3 , 4 , ] nice"),
             Ok(("nice", vec![1, 2, 3, 4,]))
         );
-        assert_eq!(list(stdp::U32).parse("1,2,3,4,"), Err(()));
+        assert_eq!(
+            list(stdp::U32).parse("1,2,3,4,"),
+            Err(ParseError::PrefixNotFound)
+        );
         assert_eq!(list(stdp::U32).parse("[]"), Ok(("", vec![])));
     }
 
