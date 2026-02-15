@@ -125,6 +125,7 @@ pub mod stdp {
 }
 
 /// Обернуть строку в кавычки, экранировав кавычки, которые в строке уже есть
+#[allow(dead_code)]
 fn quote(input: &str) -> String {
     let mut result = String::from("\"");
     result.extend(input.chars().flat_map(|c| match c {
@@ -387,6 +388,7 @@ where
 }
 /// Конструктор [All] для трёх парсеров
 /// (в Rust нет чего-то, вроде variadic templates из C++)
+#[allow(dead_code)]
 fn all3<A0: Parser, A1: Parser, A2: Parser>(a0: A0, a1: A1, a2: A2) -> All<(A0, A1, A2)> {
     All {
         parser: (a0, a1, a2),
@@ -412,6 +414,7 @@ where
 }
 /// Конструктор [All] для четырёх парсеров
 /// (в Rust нет чего-то, вроде variadic templates из C++)
+#[allow(dead_code)]
 fn all4<A0: Parser, A1: Parser, A2: Parser, A3: Parser>(
     a0: A0,
     a1: A1,
@@ -725,8 +728,10 @@ where
         self.parser.7.parse(input)
     }
 }
+
 /// Конструктор [Alt] для восьми парсеров
 /// (в Rust нет чего-то, вроде variadic templates из C++)
+#[allow(clippy::too_many_arguments)]
 fn alt8<
     Dest,
     A0: Parser<Dest = Dest>,
@@ -798,12 +803,14 @@ impl From<[u8; AUTHDATA_SIZE]> for AuthData {
 }
 
 /// Конструкция 'либо-либо'
+#[allow(dead_code)]
 enum Either<Left, Right> {
     Left(Left),
     Right(Right),
 }
 
 /// Статус, которые можно парсить
+#[allow(dead_code)]
 enum Status {
     Ok,
     Err(String),
